@@ -1,6 +1,6 @@
 [package]
 name = "agy-auth"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2021"
 authors = ["hulei"]
 description = "Standalone AGY CLI Multi-Account Management Tool"
@@ -23,3 +23,5 @@ base64 = "0.22"
 anyhow = "1.0"
 tempfile = "3"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

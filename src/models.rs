@@ -16,6 +16,12 @@ pub struct TokenData {
     pub oauth_client_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Space-separated scopes Google reported for this grant. Field name matches
+    /// Cockpit Tools so imported accounts keep it. `None` means "not yet known".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_scopes: Option<String>,
 }
 
 impl TokenData {
@@ -37,6 +43,8 @@ impl TokenData {
             is_gcp_tos: None,
             oauth_client_key: None,
             id_token: None,
+            session_id: None,
+            granted_scopes: None,
         }
     }
 
@@ -47,6 +55,11 @@ impl TokenData {
     ) -> Self {
         self.oauth_client_key = oauth_client_key;
         self.id_token = id_token;
+        self
+    }
+
+    pub fn with_granted_scopes(mut self, granted_scopes: Option<String>) -> Self {
+        self.granted_scopes = granted_scopes.filter(|value| !value.trim().is_empty());
         self
     }
 }

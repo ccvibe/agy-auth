@@ -27,7 +27,7 @@ pub fn encode_string_field(field_num: u32, value: &str) -> Vec<u8> {
 
 /// Encode Varint field (wire_type = 0)
 pub fn encode_varint_field(field_num: u32, value: u64) -> Vec<u8> {
-    let tag = (field_num << 3) | 0;
+    let tag = field_num << 3;
     let mut field = encode_varint(tag as u64);
     field.extend(encode_varint(value));
     field
@@ -107,7 +107,7 @@ pub fn create_oauth_info_with_metadata(
     let field3 = encode_string_field(3, refresh_token);
 
     // Field 4: expiry (nested Timestamp message, wire_type = 2)
-    let timestamp_tag = (1 << 3) | 0;
+    let timestamp_tag = 1 << 3;
     let mut timestamp_msg = encode_varint(timestamp_tag);
     timestamp_msg.extend(encode_varint(expiry as u64));
     timestamp_msg.extend(encode_varint_field(2, 0));
@@ -341,7 +341,7 @@ fn scan_refresh_token_strings(data: &[u8]) -> Option<String> {
                                 return Some(token);
                             }
                             if let Some(token) = extract_string_field(&decoded, 3)
-                                .filter(|t| looks_like_refresh_token(&t))
+                                .filter(|t| looks_like_refresh_token(t))
                             {
                                 return Some(token);
                             }

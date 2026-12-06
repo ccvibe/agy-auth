@@ -1,4 +1,12 @@
+// Credential synchronization adapted from Cockpit Tools; see THIRD_PARTY_NOTICES.md.
+use super::atomic_write::{write_private, FileSnapshot};
 use super::models::Account;
+use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::time::Duration;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(serde::Serialize)]
 struct AntigravityCredentialToken {
@@ -12,6 +20,11 @@ struct AntigravityCredentialToken {
 struct AntigravityCredentialPayload {
     token: AntigravityCredentialToken,
     auth_method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_token: Option<String>,
+    /// agy 1.5.x writes this field in its own session file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_token_email: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -26,6 +39,9 @@ struct StoredAntigravityCredentialToken {
 struct StoredAntigravityCredentialPayload {
     token: StoredAntigravityCredentialToken,
     auth_method: Option<String>,
+    id_token: Option<String>,
+    #[serde(default)]
+    id_token_email: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +52,8 @@ pub struct AntigravitySystemCredential {
     pub token_type: Option<String>,
     pub expiry: Option<String>,
     pub auth_method: Option<String>,
+    pub id_token: Option<String>,
+    pub id_token_email: Option<String>,
 }
 
 fn normalize_non_empty(value: Option<&str>) -> Option<String> {
@@ -64,7 +82,9 @@ fn normalize_antigravity_credential_secret(secret: &str) -> Result<String, Strin
     Ok(trimmed.to_string())
 }
 
-fn parse_antigravity_system_credential(secret: &str) -> Result<AntigravitySystemCredential, String> {
+pub(crate) fn parse_antigravity_system_credential(
+    secret: &str,
+) -> Result<AntigravitySystemCredential, String> {
     let payload_json = normalize_antigravity_credential_secret(secret)?;
     let payload: StoredAntigravityCredentialPayload = serde_json::from_str(&payload_json)
         .map_err(|e| format!("Failed to parse Antigravity system credential: {}", e))?;
@@ -77,6 +97,8 @@ fn parse_antigravity_system_credential(secret: &str) -> Result<AntigravitySystem
         token_type: normalize_non_empty(payload.token.token_type.as_deref()),
         expiry: normalize_non_empty(payload.token.expiry.as_deref()),
         auth_method: normalize_non_empty(payload.auth_method.as_deref()),
+        id_token: normalize_non_empty(payload.id_token.as_deref()),
+        id_token_email: normalize_non_empty(payload.id_token_email.as_deref()),
     })
 }
 
@@ -89,27 +111,29 @@ pub fn read_antigravity_system_credential() -> Result<Option<AntigravitySystemCr
     }
 }
 
-fn read_antigravity_system_credential_secret() -> Result<Option<String>, String> {
+pub(crate) fn read_antigravity_system_credential_secret() -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
 
-        let output = Command::new("security")
-            .args([
+        let output = super::process_timeout::output_with_timeout(
+            Command::new("security").args([
                 "find-generic-password",
                 "-s",
                 "gemini",
                 "-a",
                 "antigravity",
                 "-w",
-            ])
-            .output()
-            .map_err(|e| format!("Failed to run security command: {}", e))?;
+            ]),
+            CREDENTIAL_TIMEOUT,
+        )
+        .map_err(|e| format!("Failed to run security command: {}", e))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             // Item not found
-            if stderr.contains("could not be found") || stderr.contains("SecKeychainSearchCopyNext") {
+            if stderr.contains("could not be found") || stderr.contains("SecKeychainSearchCopyNext")
+            {
                 return Ok(None);
             }
             return Err(format!("Keychain read failed: {}", stderr.trim()));
@@ -194,16 +218,16 @@ fn read_antigravity_system_credential_secret() -> Result<Option<String>, String>
             }
 
             let credential = &*credential_ptr;
-            let secret = if credential.credential_blob.is_null() || credential.credential_blob_size == 0
-            {
-                String::new()
-            } else {
-                let bytes = std::slice::from_raw_parts(
-                    credential.credential_blob,
-                    credential.credential_blob_size as usize,
-                );
-                String::from_utf8_lossy(bytes).trim().to_string()
-            };
+            let secret =
+                if credential.credential_blob.is_null() || credential.credential_blob_size == 0 {
+                    String::new()
+                } else {
+                    let bytes = std::slice::from_raw_parts(
+                        credential.credential_blob,
+                        credential.credential_blob_size as usize,
+                    );
+                    String::from_utf8_lossy(bytes).trim().to_string()
+                };
             CredFree(credential_ptr.cast());
 
             if secret.is_empty() {
@@ -218,10 +242,17 @@ fn read_antigravity_system_credential_secret() -> Result<Option<String>, String>
     {
         use std::process::Command;
 
-        let output = Command::new("secret-tool")
-            .args(["lookup", "service", "gemini", "username", "antigravity"])
-            .output()
-            .map_err(|e| format!("Failed to run secret-tool: {}", e))?;
+        let output = super::process_timeout::output_with_timeout(
+            Command::new("secret-tool").args([
+                "lookup",
+                "service",
+                "gemini",
+                "username",
+                "antigravity",
+            ]),
+            CREDENTIAL_TIMEOUT,
+        )
+        .map_err(|e| format!("Failed to run secret-tool: {}", e))?;
 
         if !output.status.success() {
             // Not found is common when nothing is stored
@@ -242,6 +273,10 @@ fn read_antigravity_system_credential_secret() -> Result<Option<String>, String>
     }
 }
 
+#[cfg(test)]
+#[path = "credential_tests.rs"]
+mod tests;
+
 fn build_antigravity_credential_payload(account: &Account) -> Result<String, String> {
     let expiry = chrono::DateTime::from_timestamp(account.token.expiry_timestamp, 0)
         .unwrap_or_else(chrono::Utc::now)
@@ -255,50 +290,222 @@ fn build_antigravity_credential_payload(account: &Account) -> Result<String, Str
             expiry,
         },
         auth_method: "consumer".to_string(),
+        id_token: account.token.id_token.clone(),
+        id_token_email: normalize_non_empty(Some(&account.email)),
     })
     .map_err(|e| format!("Failed to serialize credential payload: {}", e))
 }
 
-pub fn write_antigravity_system_credential(account: &Account) -> Result<(), String> {
-    let payload_json = build_antigravity_credential_payload(account)?;
-
+/// Encode a payload the way the platform store expects (go-keyring on macOS).
+fn encode_system_secret(payload: &str) -> String {
     #[cfg(target_os = "macos")]
     {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
-        use std::process::Command;
-
-        let encoded_payload = STANDARD.encode(&payload_json);
-        let keychain_value = format!("go-keyring-base64:{}", encoded_payload);
-
-        let _ = Command::new("security")
-            .args([
-                "delete-generic-password",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity",
-            ])
-            .output();
-
-        let output = Command::new("security")
-            .args([
-                "add-generic-password",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity",
-                "-w",
-                &keychain_value,
-                "-A",
-            ])
-            .output()
-            .map_err(|e| format!("Failed to run security command: {}", e))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("Keychain write failed: {}", stderr.trim()));
-        }
+        format!("go-keyring-base64:{}", STANDARD.encode(payload))
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        payload.to_string()
+    }
+}
+
+/// The OS secret store (Keychain / Credential Manager / Secret Service), as raw secrets.
+pub(crate) trait SystemStore {
+    fn read(&self) -> Result<Option<String>, String>;
+    fn write(&self, secret: &str) -> Result<(), String>;
+}
+
+struct OsSystemStore;
+
+impl SystemStore for OsSystemStore {
+    fn read(&self) -> Result<Option<String>, String> {
+        read_antigravity_system_credential_secret()
+    }
+    fn write(&self, secret: &str) -> Result<(), String> {
+        write_system_secret(secret)
+    }
+}
+
+/// An extra file written in the same transaction (for example google_accounts.json).
+pub struct FileUpdate {
+    pub path: PathBuf,
+    pub content: Vec<u8>,
+}
+
+pub fn desktop_fallback_path(gemini: &Path) -> PathBuf {
+    gemini.join("jetski-standalone-oauth-token")
+}
+
+pub fn cli_session_file(gemini: &Path) -> PathBuf {
+    gemini
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token")
+}
+
+/// Switch every client store to `account`, then run `finalize` (marking the account
+/// active). If any step after the first write fails, every store is restored.
+pub fn switch_client_stores(
+    account: &Account,
+    extra_files: Vec<FileUpdate>,
+    finalize: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let payload = build_antigravity_credential_payload(account)?;
+    let home = dirs::home_dir().ok_or("Unable to get home directory")?;
+    switch_client_stores_at(
+        &home.join(".gemini"),
+        &payload,
+        extra_files,
+        &OsSystemStore,
+        finalize,
+    )
+}
+
+fn initialized_cli_session_path(gemini: &Path) -> Result<Option<PathBuf>, String> {
+    let directory = gemini.join("antigravity-cli");
+    match std::fs::metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some(cli_session_file(gemini))),
+        Ok(_) => Err(format!(
+            "CLI session directory is not a directory: {}",
+            directory.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "Failed to inspect {}: {}",
+            directory.display(),
+            error
+        )),
+    }
+}
+
+pub(crate) fn switch_client_stores_at(
+    gemini: &Path,
+    payload: &str,
+    extra_files: Vec<FileUpdate>,
+    system: &impl SystemStore,
+    finalize: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // Do not initialize agy on the user's behalf; sync only an existing CLI directory.
+    let mut updates = vec![FileUpdate {
+        path: desktop_fallback_path(gemini),
+        content: payload.as_bytes().to_vec(),
+    }];
+    if let Some(path) = initialized_cli_session_path(gemini)? {
+        updates.push(FileUpdate {
+            path,
+            content: payload.as_bytes().to_vec(),
+        });
+    }
+    updates.extend(extra_files);
+
+    // Preflight: capture everything that will change before changing anything.
+    let snapshots = updates
+        .iter()
+        .map(|update| FileSnapshot::capture(&update.path))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}. Nothing was changed.", e))?;
+    let previous_system = system.read().map_err(|e| {
+        format!(
+            "Could not read the current system credential: {}. Nothing was changed.",
+            e
+        )
+    })?;
+
+    system
+        .write(&encode_system_secret(payload))
+        .map_err(|e| format!("Failed to update the system credential: {}", e))?;
+
+    let mut written = 0;
+    let mut failure = None;
+    for update in &updates {
+        if let Err(error) = write_private(&update.path, &update.content) {
+            failure = Some(error);
+            break;
+        }
+        written += 1;
+    }
+    let failure = match failure {
+        Some(error) => error,
+        None => match finalize() {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        },
+    };
+
+    let rollback = rollback(&snapshots[..written], previous_system.as_deref(), system);
+    Err(match rollback {
+        Ok(()) => format!(
+            "{}. All credential changes were rolled back; the previous account is still active.",
+            failure
+        ),
+        Err(problem) => format!(
+            "{}. Rollback was incomplete ({}). Retry switching the account.",
+            failure, problem
+        ),
+    })
+}
+
+fn rollback(
+    snapshots: &[FileSnapshot],
+    previous_system: Option<&str>,
+    system: &impl SystemStore,
+) -> Result<(), String> {
+    let mut problems: Vec<String> = snapshots
+        .iter()
+        .rev()
+        .filter_map(|snapshot| snapshot.restore().err())
+        .collect();
+    match previous_system {
+        // Only restore a value we could parse; never write back something unrecognized.
+        Some(secret) if parse_antigravity_system_credential(secret).is_ok() => {
+            if let Err(error) = system.write(secret) {
+                problems.push(format!("system credential: {}", error));
+            }
+        }
+        Some(_) => problems.push("the previous system credential was unrecognized".into()),
+        None => problems.push("there was no previous system credential to restore".into()),
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_keychain_value(
+    value: &str,
+    program: &std::ffi::OsStr,
+    timeout: Duration,
+) -> Result<(), String> {
+    use std::process::Command;
+    // Upsert in place. Never delete first or reset the existing access policy with -A/-T.
+    let output = super::process_timeout::output_with_timeout(
+        Command::new(program).args([
+            "add-generic-password",
+            "-U",
+            "-s",
+            "gemini",
+            "-a",
+            "antigravity",
+            "-w",
+            value,
+        ]),
+        timeout,
+    )
+    .map_err(|e| format!("Failed to run security command: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Keychain write failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Write a raw secret, already encoded for the platform store.
+fn write_system_secret(secret: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    write_keychain_value(secret, std::ffi::OsStr::new("security"), CREDENTIAL_TIMEOUT)?;
 
     #[cfg(target_os = "windows")]
     {
@@ -330,7 +537,6 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
 
         #[link(name = "advapi32")]
         extern "system" {
-            fn CredDeleteW(target_name: *const u16, type_: u32, flags: u32) -> i32;
             fn CredWriteW(credential: *const CredentialW, flags: u32) -> i32;
         }
 
@@ -345,7 +551,7 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let secret = payload_json.as_bytes();
+        let secret = secret.as_bytes();
 
         let credential = CredentialW {
             flags: 0,
@@ -366,7 +572,7 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
         };
 
         unsafe {
-            let _ = CredDeleteW(target_wide.as_ptr(), CRED_TYPE_GENERIC, 0);
+            // CredWriteW replaces the existing target without deleting it first.
             if CredWriteW(&credential, 0) == 0 {
                 return Err(format!(
                     "Failed to write to Windows Credential Manager: {}",
@@ -378,33 +584,21 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
 
     #[cfg(target_os = "linux")]
     {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
+        use std::process::Command;
 
-        let mut child = Command::new("secret-tool")
-            .args([
+        let output = super::process_timeout::output_with_input_timeout(
+            Command::new("secret-tool").args([
                 "store",
                 "--label=gemini",
                 "service",
                 "gemini",
                 "username",
                 "antigravity",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Failed to spawn secret-tool: {}", e))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(payload_json.as_bytes())
-                .map_err(|e| format!("Failed to write to secret-tool: {}", e))?;
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("Failed to wait for secret-tool: {}", e))?;
+            ]),
+            Some(secret.as_bytes()),
+            CREDENTIAL_TIMEOUT,
+        )
+        .map_err(|e| format!("Failed to run secret-tool: {}", e))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!("secret-tool write failed: {}", stderr.trim()));

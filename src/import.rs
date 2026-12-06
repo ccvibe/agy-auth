@@ -15,7 +15,7 @@ struct ImportEntry {
     refresh_token: String,
     tags: Vec<String>,
     notes: Option<String>,
-    /// When importing a full Account payload, reuse token fields if refresh fails later? No — always refresh.
+    /// Preserve OAuth metadata; also allow offline fallback for full Account payloads.
     token_override: Option<TokenData>,
 }
 
@@ -27,15 +27,15 @@ pub struct ImportSummary {
 
 /// Import the current Antigravity account from local OS / IDE / CLI credentials.
 pub async fn import_from_local() -> Result<Account, String> {
-    let (refresh_token, source) = discover_local_refresh_token()?;
+    let (token, source) = discover_local_refresh_token()?;
     println!("Found local Antigravity credentials from: {}", source);
     import_from_refresh_token(
-        refresh_token,
-        None,
+        token.refresh_token.clone(),
         None,
         Vec::new(),
         None,
         &format!("local ({})", source),
+        Some(&token),
     )
     .await
 }
@@ -44,8 +44,7 @@ pub async fn import_from_local() -> Result<Account, String> {
 pub async fn import_from_json_file(path: &Path) -> Result<ImportSummary, String> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read JSON file '{}': {}", path.display(), e))?;
-    import_from_json_content(&content, path.file_stem().and_then(|s| s.to_str()))
-        .await
+    import_from_json_content(&content, path.file_stem().and_then(|s| s.to_str())).await
 }
 
 pub async fn import_from_json_content(
@@ -79,22 +78,17 @@ pub async fn import_from_json_content(
             .email
             .clone()
             .unwrap_or_else(|| format!("entry #{}", index + 1));
-        println!(
-            "[{}/{}] Importing {}...",
-            index + 1,
-            total,
-            label
-        );
+        println!("[{}/{}] Importing {}...", index + 1, total, label);
 
         // Prefer live refresh so tokens stay fresh. Fall back to embedded TokenData
         // only when the payload already has a full Account token and refresh fails.
         match import_from_refresh_token(
             entry.refresh_token.clone(),
-            entry.email.clone(),
             entry.name.clone(),
             entry.tags.clone(),
             entry.notes.clone(),
             "json",
+            entry.token_override.as_ref(),
         )
         .await
         {
@@ -123,9 +117,7 @@ pub async fn import_from_json_content(
                     // Use embedded token without network refresh as last resort.
                     match storage::upsert_account(email, entry.name.clone(), token) {
                         Ok(mut account) => {
-                            if let Err(e) =
-                                apply_metadata(&mut account, entry.tags, entry.notes)
-                            {
+                            if let Err(e) = apply_metadata(&mut account, entry.tags, entry.notes) {
                                 failed.push((account.email.clone(), e));
                                 continue;
                             }
@@ -135,10 +127,7 @@ pub async fn import_from_json_content(
                         Err(e) => {
                             failed.push((
                                 label,
-                                format!(
-                                    "save failed after refresh error ({}): {}",
-                                    refresh_err, e
-                                ),
+                                format!("save failed after refresh error ({}): {}", refresh_err, e),
                             ));
                         }
                     }
@@ -154,40 +143,37 @@ pub async fn import_from_json_content(
 
 async fn import_from_refresh_token(
     refresh_token: String,
-    email_hint: Option<String>,
     name_hint: Option<String>,
     tags: Vec<String>,
     notes: Option<String>,
     source_label: &str,
+    token_hint: Option<&TokenData>,
 ) -> Result<Account, String> {
     let refresh_token = refresh_token.trim().to_string();
     if refresh_token.is_empty() {
         return Err(format!("{} refresh_token is empty", source_label));
     }
 
-    let token_response = oauth::refresh_access_token(&refresh_token).await?;
+    let token_response = oauth::refresh_access_token_with_client(
+        &refresh_token,
+        token_hint.and_then(|token| token.oauth_client_key.as_deref()),
+    )
+    .await?;
     let user_info = oauth::get_user_info(&token_response.access_token).await?;
 
-    let email = email_hint
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| user_info.email.clone());
+    // A JSON label is not proof of identity; never inject another account's email.
+    let email = user_info.email.clone();
 
     let name = name_hint
         .filter(|s| !s.trim().is_empty())
         .or_else(|| user_info.get_display_name());
 
-    let final_refresh = token_response
-        .refresh_token
-        .unwrap_or(refresh_token);
-
-    let token = TokenData::new(
-        token_response.access_token,
-        final_refresh,
-        token_response.expires_in,
-        Some(email.clone()),
-    )
-    .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token);
+    let mut previous = token_hint.cloned().unwrap_or_else(|| {
+        TokenData::new(String::new(), refresh_token.clone(), 0, Some(email.clone()))
+    });
+    previous.refresh_token = refresh_token;
+    previous.email = Some(email.clone());
+    let token = oauth::build_refreshed_token(&previous, token_response);
 
     let mut account = storage::upsert_account(email, name, token)?;
     apply_metadata(&mut account, tags, notes)?;
@@ -214,14 +200,21 @@ fn apply_metadata(
     Ok(())
 }
 
-fn discover_local_refresh_token() -> Result<(String, &'static str), String> {
+fn discover_local_refresh_token() -> Result<(TokenData, &'static str), String> {
     let mut errors = Vec::new();
 
     // 1) OS secret storage (Keychain / Credential Manager / secret-tool)
     match credential::read_antigravity_system_credential() {
         Ok(Some(cred)) => {
             if !cred.refresh_token.trim().is_empty() {
-                return Ok((cred.refresh_token, "system credential store"));
+                let token = TokenData::new(
+                    cred.access_token.unwrap_or_default(),
+                    cred.refresh_token,
+                    0,
+                    None,
+                )
+                .with_oauth_metadata(None, cred.id_token);
+                return Ok((token, "system credential store"));
             }
             errors.push("system credential store: empty refresh_token".to_string());
         }
@@ -238,7 +231,12 @@ fn discover_local_refresh_token() -> Result<(String, &'static str), String> {
 
     // 3) Antigravity IDE state.vscdb
     match read_ide_db_refresh_token() {
-        Ok(Some(token)) => return Ok((token, "IDE state.vscdb")),
+        Ok(Some(refresh)) => {
+            return Ok((
+                TokenData::new(String::new(), refresh, 0, None),
+                "IDE state.vscdb",
+            ))
+        }
         Ok(None) => errors.push("IDE state.vscdb: not found or empty".to_string()),
         Err(e) => errors.push(format!("IDE state.vscdb: {}", e)),
     }
@@ -249,41 +247,67 @@ fn discover_local_refresh_token() -> Result<(String, &'static str), String> {
     ))
 }
 
-fn read_cli_oauth_refresh_token() -> Result<Option<String>, String> {
+fn read_cli_oauth_refresh_token() -> Result<Option<TokenData>, String> {
     let home = dirs::home_dir().ok_or("Unable to get home directory")?;
+    read_oauth_files_at(&home.join(".gemini"))
+}
+
+fn read_oauth_files_at(gemini: &Path) -> Result<Option<TokenData>, String> {
     let candidates = [
-        home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
-        home.join(".gemini/antigravity/antigravity-oauth-token"),
+        gemini.join("antigravity-cli/antigravity-oauth-token"),
+        gemini.join("antigravity/antigravity-oauth-token"),
+        gemini.join("jetski-standalone-oauth-token"),
     ];
-
+    let mut errors = Vec::new();
     for path in candidates {
-        if !path.exists() {
-            continue;
-        }
-        let content = fs::read_to_string(&path)
-            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-        let value: serde_json::Value = serde_json::from_str(&content)
-            .map_err(|e| format!("Failed to parse {}: {}", path.display(), e))?;
-
-        if let Some(token) = value
-            .pointer("/token/refresh_token")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Ok(Some(token.to_string()));
-        }
-        if let Some(token) = value
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Ok(Some(token.to_string()));
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                errors.push(format!("{}: {}", path.display(), error));
+                continue;
+            }
+        };
+        match parse_local_oauth_token(&content) {
+            Ok(Some(token)) => return Ok(Some(token)),
+            Ok(None) => errors.push(format!("{}: missing refresh_token", path.display())),
+            Err(error) => errors.push(format!("{}: {}", path.display(), error)),
         }
     }
+    if errors.is_empty() {
+        Ok(None)
+    } else {
+        Err(errors.join("; "))
+    }
+}
 
-    Ok(None)
+fn parse_local_oauth_token(content: &str) -> Result<Option<TokenData>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(content).map_err(|e| format!("Invalid OAuth token JSON: {}", e))?;
+    let body = value.get("token").unwrap_or(&value);
+    let Some(refresh) = body
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut token = serde_json::from_value::<TokenData>(body.clone())
+        .unwrap_or_else(|_| TokenData::new(String::new(), refresh.to_string(), 0, None));
+    token.id_token = value
+        .get("id_token")
+        .or_else(|| body.get("id_token"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    token.oauth_client_key = body
+        .get("oauth_client_key")
+        .or_else(|| value.get("oauth_client_key"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    Ok(Some(token))
 }
 
 fn read_ide_db_refresh_token() -> Result<Option<String>, String> {
@@ -308,7 +332,9 @@ fn read_ide_db_refresh_token() -> Result<Option<String>, String> {
         .decode(state_data.trim())
         .map_err(|e| format!("Failed to base64-decode IDE oauth token: {}", e))?;
 
-    Ok(protobuf::extract_refresh_token_from_unified_oauth_token(&blob))
+    Ok(protobuf::extract_refresh_token_from_unified_oauth_token(
+        &blob,
+    ))
 }
 
 fn collect_import_entries(
@@ -364,8 +390,8 @@ fn collect_import_entries(
     }
 
     // 3) Generic JSON object / array extraction (token.refresh_token etc.)
-    let parsed: serde_json::Value = serde_json::from_str(json_content)
-        .map_err(|e| format!("JSON parse error: {}", e))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(json_content).map_err(|e| format!("JSON parse error: {}", e))?;
 
     let mut entries = Vec::new();
     match parsed {
@@ -455,4 +481,70 @@ fn extract_import_entry(
         notes,
         token_override,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn local_files_preserve_top_level_id_token_and_legacy_flat_tokens() {
+        for value in [
+            json!({"token": {"refresh_token": "refresh"}, "id_token": "id"}),
+            json!({"refresh_token": "refresh", "id_token": "id"}),
+        ] {
+            let token = parse_local_oauth_token(&value.to_string())
+                .unwrap()
+                .unwrap();
+            assert_eq!(token.refresh_token, "refresh");
+            assert_eq!(token.id_token.as_deref(), Some("id"));
+        }
+        assert!(parse_local_oauth_token("{}").unwrap().is_none());
+    }
+
+    #[test]
+    fn damaged_cli_file_does_not_hide_valid_standalone_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("antigravity-cli")).unwrap();
+        std::fs::write(
+            dir.path().join("antigravity-cli/antigravity-oauth-token"),
+            "broken",
+        )
+        .unwrap();
+        let fallback = dir.path().join("jetski-standalone-oauth-token");
+        let original =
+            json!({"token": {"refresh_token": "fallback-refresh"}, "id_token": "fallback-id"})
+                .to_string();
+        std::fs::write(&fallback, &original).unwrap();
+        let token = read_oauth_files_at(dir.path()).unwrap().unwrap();
+        assert_eq!(token.refresh_token, "fallback-refresh");
+        assert_eq!(token.id_token.as_deref(), Some("fallback-id"));
+        assert_eq!(std::fs::read_to_string(fallback).unwrap(), original);
+    }
+
+    #[test]
+    fn cockpit_account_and_old_tokens_remain_importable() {
+        let mut token = TokenData::new(
+            "access".into(),
+            "refresh".into(),
+            3600,
+            Some("user@example.com".into()),
+        );
+        token.session_id = Some("session".into());
+        token.id_token = Some("id".into());
+        token.oauth_client_key = Some("antigravity_enterprise".into());
+        let account = Account::new("account".into(), "user@example.com".into(), token);
+        let content = serde_json::to_string(&account).unwrap();
+        let entries = collect_import_entries(&content, &None).unwrap();
+        let hint = entries[0].token_override.as_ref().unwrap();
+        assert_eq!(hint.session_id.as_deref(), Some("session"));
+        assert_eq!(hint.id_token.as_deref(), Some("id"));
+        let mut old = serde_json::to_value(hint).unwrap();
+        old.as_object_mut().unwrap().remove("session_id");
+        assert!(serde_json::from_value::<TokenData>(old)
+            .unwrap()
+            .session_id
+            .is_none());
+    }
 }

@@ -1,11 +1,44 @@
 use serde_json::{Map, Value};
-use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Synchronize Google's account-selection cache, not OAuth credentials.
-pub fn sync_active_account(email: &str) -> anyhow::Result<()> {
+/// Google's account-selection cache (not OAuth credentials).
+pub fn cache_path() -> anyhow::Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Unable to get home directory"))?;
-    sync_active_account_at(&home.join(".gemini/google_accounts.json"), email)
+    Ok(home.join(".gemini/google_accounts.json"))
+}
+
+/// Validate the cache and render its updated content without writing anything,
+/// so a damaged cache aborts a switch before any credential store changes.
+pub fn render_active_account(path: &Path, email: &str) -> anyhow::Result<Vec<u8>> {
+    use anyhow::Context;
+
+    let value = match std::fs::read(path) {
+        Ok(content) => serde_json::from_slice(&content)
+            .with_context(|| format!("Failed to parse {}", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read {}", path.display()))
+        }
+    };
+    let mut content = serde_json::to_vec_pretty(&updated_accounts(value, email)?)?;
+    content.push(b'\n');
+    Ok(content)
+}
+
+/// The `active` email recorded in the cache, if any.
+pub fn read_active(path: &Path) -> Result<Option<String>, String> {
+    let content = match std::fs::read(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let value: Value = serde_json::from_slice(&content).map_err(|e| e.to_string())?;
+    Ok(value
+        .get("active")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        .map(str::to_owned))
 }
 
 fn updated_accounts(value: Value, email: &str) -> anyhow::Result<Value> {
@@ -55,39 +88,15 @@ fn updated_accounts(value: Value, email: &str) -> anyhow::Result<Value> {
     Ok(Value::Object(object))
 }
 
-fn sync_active_account_at(path: &Path, email: &str) -> anyhow::Result<()> {
-    use anyhow::Context;
-
-    let value = match std::fs::read(path) {
-        Ok(content) => serde_json::from_slice(&content)
-            .with_context(|| format!("Failed to parse {}", path.display()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to read {}", path.display()))
-        }
-    };
-    // Validate before creating directories or replacing any existing file.
-    let updated = updated_accounts(value, email)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Missing cache parent directory"))?;
-    std::fs::create_dir_all(parent)?;
-    // A same-directory temporary file allows atomic replacement on supported platforms.
-    // NamedTempFile creates private (0600) files on Unix and cleans up on failure.
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temporary, &updated)?;
-    temporary.write_all(b"\n")?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist(path)
-        .with_context(|| format!("Failed to replace {}", path.display()))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn sync_active_account_at(path: &Path, email: &str) -> anyhow::Result<()> {
+        let content = render_active_account(path, email)?;
+        crate::atomic_write::write_private(path, &content).map_err(anyhow::Error::msg)
+    }
 
     #[test]
     fn switching_preserves_metadata_and_normalizes_history() {
